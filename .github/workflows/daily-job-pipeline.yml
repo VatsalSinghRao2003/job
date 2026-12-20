@@ -1,0 +1,91 @@
+name: Daily Job Discovery Pipeline
+
+on:
+  schedule:
+    # 08:00 Asia/Kolkata = 02:30 UTC daily (note: GitHub cron may start a few minutes late)
+    - cron: "30 2 * * *"
+  workflow_dispatch:
+    inputs:
+      trigger_type:
+        description: "Trigger source label"
+        required: false
+        default: "manual"
+        type: choice
+        options:
+          - manual
+          - scheduled
+      send_telegram:
+        description: "Send Telegram summary notification"
+        required: false
+        default: "true"
+        type: boolean
+
+concurrency:
+  group: daily-job-pipeline
+  cancel-in-progress: false
+
+jobs:
+  discover-and-match:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+          cache-dependency-path: pipeline/requirements.txt
+
+      - name: Install Python dependencies
+        run: python -m pip install --upgrade pip && pip install -r pipeline/requirements.txt
+
+      - name: Run unit tests before cloud run
+        run: python -m pytest -v pipeline/tests/test_pipeline.py
+
+      - name: Execute 14-step job discovery pipeline
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+          PIPELINE_OWNER_USER_ID: ${{ secrets.PIPELINE_OWNER_USER_ID }}
+          NEXT_PUBLIC_APP_URL: ${{ secrets.NEXT_PUBLIC_APP_URL }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          ALERT_IMAP_HOST: ${{ secrets.ALERT_IMAP_HOST }}
+          ALERT_IMAP_PORT: ${{ secrets.ALERT_IMAP_PORT }}
+          ALERT_IMAP_USER: ${{ secrets.ALERT_IMAP_USER }}
+          ALERT_IMAP_PASSWORD: ${{ secrets.ALERT_IMAP_PASSWORD }}
+          ALERT_IMAP_FOLDER: ${{ secrets.ALERT_IMAP_FOLDER }}
+          ALERT_IMAP_LOOKBACK_DAYS: ${{ secrets.ALERT_IMAP_LOOKBACK_DAYS }}
+          LINKEDIN_PUBLIC_RSS_FEEDS: ${{ secrets.LINKEDIN_PUBLIC_RSS_FEEDS }}
+          INDEED_PUBLIC_RSS_FEEDS: ${{ secrets.INDEED_PUBLIC_RSS_FEEDS }}
+          RELAXED_ELIGIBILITY_MODE: "true"
+          PIPELINE_TIMEZONE: "Asia/Kolkata"
+        run: |
+          if [ -z "$SUPABASE_URL" ] || [ -z "$SUPABASE_SERVICE_ROLE_KEY" ] || [ -z "$PIPELINE_OWNER_USER_ID" ]; then
+            echo "::error::Missing required GitHub Secrets (SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY, PIPELINE_OWNER_USER_ID)."
+            exit 1
+          fi
+          TRIGGER="${{ inputs.trigger_type || 'scheduled' }}"
+          NOTIFY_FLAG="--notify"
+          if [ "${{ inputs.send_telegram }}" = "false" ]; then
+            NOTIFY_FLAG=""
+          fi
+          python -m pipeline.run_pipeline \
+            --storage supabase \
+            --connectors all \
+            --trigger "$TRIGGER" \
+            $NOTIFY_FLAG \
+            --json-out pipeline_report.json
+
+      - name: Upload execution report artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pipeline-report-${{ github.run_id }}
+          path: pipeline_report.json
+          if-no-files-found: ignore
+          retention-days: 14
